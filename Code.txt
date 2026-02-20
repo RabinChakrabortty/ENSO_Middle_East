@@ -1,0 +1,732 @@
+# ============================================================
+# ENSO–RAINFALL (CHIRPS) MIDDLE EAST (1981–2024)
+
+# ----------------------------
+# 0) PACKAGES (auto-install)
+# ----------------------------
+pkgs <- c(
+  "terra","sf","dplyr","tidyr","lubridate","ggplot2","ggspatial","viridis",
+  "rnaturalearth","rnaturalearthdata","slider","scales","openxlsx"
+)
+to_install <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(to_install) > 0) install.packages(to_install, dependencies = TRUE)
+
+library(terra)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(ggplot2)
+library(ggspatial)
+library(viridis)
+library(rnaturalearth)
+library(rnaturalearthdata)
+library(slider)
+library(scales)
+library(openxlsx)
+
+# ----------------------------
+# 1) USER SETTINGS
+# ----------------------------
+DPI_OUT <- 400
+
+# Input folders (put your CHIRPS files here)
+DIR_DATA_GZ  <- "data_chirps_gz"    # .tif.gz (optional)
+DIR_DATA_TIF <- "data_chirps"       # .tif (recommended)
+
+# Outputs
+DIR_OUT   <- "outputs"
+DIR_FIGS  <- file.path(DIR_OUT, "figures")
+DIR_MAPS  <- file.path(DIR_OUT, "maps_png")
+DIR_RAST  <- file.path(DIR_OUT, "rasters_tif")
+DIR_TABS  <- file.path(DIR_OUT, "tables")
+DIR_SUPP  <- file.path(DIR_OUT, "supplementary")
+DIR_TMP   <- file.path(DIR_OUT, "terra_tmp")
+DIR_ENSO  <- file.path(DIR_OUT, "enso")
+
+dir.create(DIR_DATA_GZ,  showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_DATA_TIF, showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_FIGS, showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_MAPS, showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_RAST, showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_TABS, showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_SUPP, showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_TMP, showWarnings = FALSE, recursive = TRUE)
+dir.create(DIR_ENSO, showWarnings = FALSE, recursive = TRUE)
+
+# Terra temp/cache configuration (helps memory)
+terraOptions(tempdir = DIR_TMP, memfrac = 0.6)
+
+# OPTIONAL: If you hit memory limits, set FACT_AGG > 1 (e.g., 2 or 3)
+# 1 = full resolution; 2 = 2x coarser (recommended if RAM < 16 GB)
+FACT_AGG <- 1
+
+# Wet/Dry definition for probability plot
+# "wet" = anomaly > 75th percentile; "dry" = anomaly < 25th percentile
+Q_WET <- 0.75
+Q_DRY <- 0.25
+
+# Rolling-correlation window (months)
+ROLL_WIN <- 120   # 10 years * 12 months
+
+# ----------------------------
+# 2) STUDY AREA (Middle East boundary)
+# ----------------------------
+me_sf <- rnaturalearth::ne_countries(
+  continent = "Asia", scale = "medium", returnclass = "sf"
+) |>
+  dplyr::filter(
+    name %in% c(
+      "Turkey","Iran","Iraq","Saudi Arabia","Syria","Jordan",
+      "Israel","Lebanon","Oman","Yemen",
+      "United Arab Emirates","Qatar","Kuwait","Bahrain"
+    )
+  ) |>
+  st_make_valid()
+
+me_vect <- terra::vect(me_sf)
+
+# ----------------------------
+# 3) HELPERS
+# ----------------------------
+
+# 3.1 Unzip .tif.gz -> .tif
+gunzip_to_tif <- function(gz_path, out_dir) {
+  tif_name <- sub("\\.gz$", "", basename(gz_path))
+  tif_path <- file.path(out_dir, tif_name)
+
+  if (file.exists(tif_path) && file.info(tif_path)$size > 10000) return(tif_path)
+
+  message("Unzipping: ", basename(gz_path))
+  con_in  <- gzfile(gz_path, open="rb")
+  con_out <- file(tif_path, open="wb")
+  on.exit({ try(close(con_in), silent=TRUE); try(close(con_out), silent=TRUE) }, add=TRUE)
+
+  repeat {
+    buf <- readBin(con_in, what="raw", n=1024*1024)
+    if (length(buf) == 0) break
+    writeBin(buf, con_out)
+  }
+
+  if (!file.exists(tif_path) || file.info(tif_path)$size < 10000) return(NA_character_)
+  tif_path
+}
+
+# 3.2 Parse dates from filename (returns character "YYYY-MM-01" or NA)
+get_date_from_name_chr <- function(fn) {
+  b <- basename(fn)
+  # find YYYY.MM anywhere (CHIRPS: chirps-v2.0.YYYY.MM.tif)
+  m <- regmatches(b, regexpr("\\d{4}\\.\\d{2}", b))
+  if (length(m) == 0 || nchar(m) == 0) return(NA_character_)
+  paste0(sub("\\.", "-", m), "-01")
+}
+
+# 3.3 Robust download via curl (avoids RStudio timeout issues)
+curl_download <- function(url, dest, max_time = 300) {
+  cmd <- sprintf(
+    'curl -L -f --retry 6 --retry-delay 2 --connect-timeout 20 --max-time %d -A "Mozilla/5.0" -o "%s" "%s"',
+    max_time, dest, url
+  )
+  status <- suppressWarnings(system(cmd))
+  file.exists(dest) && file.info(dest)$size > 1000 && status == 0
+}
+
+# 3.4 Parse Niño3.4 long anomaly table (year + 12 monthly columns)
+parse_nino34_long <- function(path_txt) {
+  lines <- readLines(path_txt, warn = FALSE)
+  # keep only lines beginning with a 4-digit year
+  lines <- lines[grepl("^\\s*\\d{4}", lines)]
+  if (length(lines) == 0) stop("ENSO file has no data lines (blocked/proxy or wrong file).")
+
+  tab <- read.table(text = lines, fill = TRUE)
+  if (ncol(tab) < 13) stop("ENSO format unexpected: need year + 12 months.")
+
+  colnames(tab) <- c("year", month.abb)
+  df <- pivot_longer(tab, -year, names_to="mon", values_to="nino34") |>
+    mutate(month = match(mon, month.abb),
+           date = as.Date(sprintf("%04d-%02d-01", year, month))) |>
+    select(date, nino34) |>
+    arrange(date)
+
+  df
+}
+
+# 3.5 Cartographic map plotter (north arrow + scale bar)
+plot_map_cartographic <- function(rm, boundary_sf, title, legend_title,
+                                 mode=c("diverging","sequential"),
+                                 midpoint=0,
+                                 out_png, dpi=400,
+                                 mask_sig=NULL) {
+
+  mode <- match.arg(mode)
+  df <- as.data.frame(rm, xy = TRUE, na.rm = FALSE)
+  names(df)[3] <- "z"
+
+  p <- ggplot() +
+    geom_raster(data = df, aes(x, y, fill = z)) +
+    geom_sf(data = boundary_sf, fill = NA, linewidth = 0.45) +
+    coord_sf(expand = FALSE) +
+    annotation_north_arrow(location = "tr", style = north_arrow_fancy_orienteering) +
+    annotation_scale(location = "bl", width_hint = 0.25) +
+    labs(title = title, fill = legend_title, x = NULL, y = NULL) +
+    theme_minimal(base_size = 13) +
+    theme(
+      panel.grid = element_blank(),
+      plot.title = element_text(face="bold", hjust=0.5)
+    )
+
+  # Optional significance overlay (mask_sig: raster with TRUE where significant)
+  if (!is.null(mask_sig)) {
+    ms <- as.data.frame(mask_sig, xy=TRUE, na.rm=TRUE)
+    names(ms)[3] <- "sig"
+    p <- p + geom_point(
+      data = ms |> dplyr::filter(sig == 1),
+      aes(x, y),
+      size = 0.18, alpha = 0.55
+    )
+  }
+
+  if (mode == "diverging") {
+    p <- p + scale_fill_gradient2(
+      low = "#2166AC", mid = "white", high = "#B2182B",
+      midpoint = midpoint,
+      na.value = "transparent",
+      labels = label_number(accuracy = 0.1)
+    )
+  } else {
+    p <- p + scale_fill_viridis_c(
+      option = "C",
+      na.value = "transparent",
+      labels = label_number(accuracy = 0.1)
+    )
+  }
+
+  ggsave(out_png, p, width = 9, height = 6.5, dpi = dpi)
+  invisible(p)
+}
+
+# ----------------------------
+# 4) LOAD CHIRPS (from local tif/tif.gz)
+# ----------------------------
+
+tif_files <- sort(list.files(DIR_DATA_TIF, pattern="\\.tif$", full.names=TRUE))
+gz_files  <- sort(list.files(DIR_DATA_GZ,  pattern="\\.tif\\.gz$", full.names=TRUE))
+
+if (length(tif_files) < 2 && length(gz_files) > 0) {
+  message("Few/no .tif found. Unzipping .tif.gz to ", normalizePath(DIR_DATA_TIF))
+  out <- vapply(gz_files, gunzip_to_tif, character(1), out_dir = DIR_DATA_TIF)
+  tif_files <- sort(list.files(DIR_DATA_TIF, pattern="\\.tif$", full.names=TRUE))
+}
+
+if (length(tif_files) < 24) {
+  stop(
+    "Not enough CHIRPS GeoTIFF files found.\n",
+    "Need at least 24 monthly files.\n",
+    "Found: ", length(tif_files), "\n",
+    "Check folders:\n - ", normalizePath(DIR_DATA_TIF), "\n - ", normalizePath(DIR_DATA_GZ)
+  )
+}
+
+# Build raster stack
+r <- rast(tif_files)
+
+# Assign dates (from filename pattern YYYY.MM)
+dates_chr <- vapply(tif_files, get_date_from_name_chr, character(1))
+dates <- as.Date(dates_chr)
+
+# fallback sequential if parsing fails
+if (all(is.na(dates))) {
+  warning("Could not parse any dates from filenames. Using sequential monthly dates from 1981-01-01.")
+  dates <- seq.Date(as.Date("1981-01-01"), by="month", length.out = length(tif_files))
+} else if (any(is.na(dates))) {
+  warning("Some filenames missing YYYY.MM; using sequential months from earliest parsed date.")
+  start_date <- min(dates, na.rm = TRUE)
+  dates <- seq.Date(start_date, by="month", length.out = length(tif_files))
+}
+
+time(r) <- dates
+
+# Optional coarsening to avoid memory problems
+if (FACT_AGG > 1) {
+  message("Aggregating rasters by factor = ", FACT_AGG, " (memory-safe)")
+  r <- aggregate(r, fact = FACT_AGG, fun = mean, na.rm = TRUE)
+  time(r) <- dates[1:nlyr(r)]
+}
+
+# Crop & mask
+r <- crop(r, me_vect)
+r <- mask(r, me_vect)
+
+# ----------------------------
+# 5) ENSO Niño3.4 (ONLINE)
+# ----------------------------
+enso_txt <- file.path(DIR_ENSO, "nino34.long.anom.data")
+
+enso_sources <- c(
+  "https://psl.noaa.gov/data/timeseries/month/data/nino34.long.anom.data",
+  "https://psl.noaa.gov/gcos_wgsp/Timeseries/Data/nino34.long.anom.data"
+)
+
+ok <- FALSE
+for (u in enso_sources) {
+  message("Trying ENSO source: ", u)
+  if (curl_download(u, enso_txt, max_time = 240)) { ok <- TRUE; break }
+}
+if (!ok) stop("ENSO download failed from all sources (network/URL blocked).")
+
+df_nino <- parse_nino34_long(enso_txt)
+
+# Align ENSO to raster months
+rain_key <- tibble(date = as.Date(time(r)), ym = format(date, "%Y-%m"))
+enso_key <- df_nino |> mutate(ym = format(date, "%Y-%m")) |> select(ym, nino34)
+
+enso_vec <- left_join(rain_key, enso_key, by = "ym")$nino34
+if (all(is.na(enso_vec))) stop("ENSO alignment failed (all NA). Check your raster dates vs ENSO dates.")
+
+# ENSO phase categories
+enso_phase <- case_when(
+  enso_vec >=  0.5 ~ "El Niño",
+  enso_vec <= -0.5 ~ "La Niña",
+  TRUE             ~ "Neutral"
+) |> factor(levels = c("La Niña","Neutral","El Niño"))
+
+idx_el <- which(enso_vec >=  0.5)
+idx_la <- which(enso_vec <= -0.5)
+idx_ne <- which(enso_vec > -0.5 & enso_vec < 0.5)
+
+# ----------------------------
+# 6) MONTHLY ANOMALIES (MEMORY-SAFE; disk-backed)
+# ----------------------------
+mons <- month(time(r))
+
+# Monthly climatology (12 layers) -> disk
+clim_12 <- tapp(
+  r, mons, fun = "mean", na.rm = TRUE,
+  filename = file.path(DIR_RAST, "ME_CLIM_12months_mm.tif"),
+  overwrite = TRUE
+)
+
+# Layer-by-layer anomalies to disk (safest)
+anom_files <- character(nlyr(r))
+for (i in 1:nlyr(r)) {
+  m <- mons[i]
+  out_i <- file.path(DIR_RAST, sprintf("ME_ANOM_%04d.tif", i))
+  ai <- r[[i]] - clim_12[[m]]
+  writeRaster(ai, out_i, overwrite = TRUE)
+  anom_files[i] <- out_i
+  if (i %% 24 == 0) gc()
+}
+
+r_anom <- rast(anom_files)
+time(r_anom) <- time(r)
+
+# ----------------------------
+# 7) AREA-MEAN TIME SERIES + CORE FIGURES
+# ----------------------------
+rain_ts <- terra::global(r_anom, mean, na.rm = TRUE)[,1]
+df_ts <- tibble(
+  date = as.Date(time(r_anom)),
+  rain_anom_mean = rain_ts,
+  nino34 = enso_vec,
+  phase = enso_phase
+) |> filter(!is.na(rain_anom_mean), !is.na(nino34))
+
+# ---- FIGURE 1 (Study area map)
+p_fig1 <- ggplot() +
+  geom_sf(data = me_sf, fill = "grey90", color = "grey30", linewidth = 0.4) +
+  annotation_north_arrow(location="tr", style=north_arrow_fancy_orienteering) +
+  annotation_scale(location="bl", width_hint = 0.25) +
+  coord_sf(expand = FALSE) +
+  labs(title = "Figure 1. Study area: Middle East domain") +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid = element_blank(), plot.title = element_text(face="bold", hjust=0.5))
+ggsave(file.path(DIR_FIGS, "Figure_01_StudyArea.png"), p_fig1, width=8.5, height=6.0, dpi=DPI_OUT)
+
+# ---- FIGURE 2 (Scatter with LOESS + R² + slope)
+lm_fit <- lm(rain_anom_mean ~ nino34, data = df_ts)
+r2 <- summary(lm_fit)$r.squared
+slope <- coef(lm_fit)[2]
+pval <- summary(lm_fit)$coefficients[2,4]
+
+p_fig2 <- ggplot(df_ts, aes(nino34, rain_anom_mean, colour = phase)) +
+  geom_hline(yintercept = 0, linewidth = 0.35) +
+  geom_vline(xintercept = c(-0.5, 0.5), linetype="dashed", linewidth = 0.35) +
+  geom_point(alpha=0.75, size=2.0) +
+  geom_smooth(method="loess", se=TRUE, linewidth=1.0) +
+  labs(
+    title = "Figure 2. ENSO–Rainfall relationship over the Middle East",
+    subtitle = sprintf("Sensitivity = %.2f mm/°C | R² = %.3f | p = %.3g", slope, r2, pval),
+    x = "Niño3.4 anomaly (°C)",
+    y = "Area-mean rainfall anomaly (mm)",
+    colour = "ENSO phase"
+  ) +
+  theme_minimal(base_size=13) +
+  theme(legend.position="bottom")
+ggsave(file.path(DIR_FIGS, "Figure_02_Scatter_ENSO_Rain.png"), p_fig2, width=10, height=6.5, dpi=DPI_OUT)
+
+# ---- FIGURE 3 (Violin + box by ENSO phase)
+p_fig3 <- ggplot(df_ts, aes(phase, rain_anom_mean, fill = phase)) +
+  geom_violin(trim=FALSE, alpha=0.55, color="grey25") +
+  geom_boxplot(width=0.18, outlier.alpha=0.25, linewidth=0.4) +
+  labs(
+    title = "Figure 3. Rainfall anomaly uncertainty by ENSO phase",
+    x = NULL, y = "Rainfall anomaly (mm)"
+  ) +
+  theme_minimal(base_size=13) +
+  theme(legend.position="none", panel.grid.minor = element_blank(),
+        plot.title = element_text(face="bold"))
+ggsave(file.path(DIR_FIGS, "Figure_03_Violin_Uncertainty.png"), p_fig3, width=9, height=6.2, dpi=DPI_OUT)
+
+# ---- FIGURE 4 (Rolling correlation)
+df_roll <- df_ts |>
+  arrange(date) |>
+  mutate(
+    r_roll = slide_dbl(
+      .x = seq_along(date),
+      .f = ~{
+        ii <- .x
+        # window indices
+        w1 <- max(1, ii - ROLL_WIN + 1)
+        w2 <- ii
+        d <- df_ts[w1:w2, ]
+        if (nrow(d) < 30) return(NA_real_)
+        cor(d$rain_anom_mean, d$nino34, use="complete.obs")
+      }
+    ),
+    date_mid = date
+  )
+
+p_fig4 <- ggplot(df_roll, aes(date_mid, r_roll)) +
+  geom_hline(yintercept=0, linewidth=0.35) +
+  geom_line(linewidth=0.85) +
+  labs(
+    title = sprintf("Figure 4. Rolling ENSO–Rainfall correlation (%d-month window)", ROLL_WIN),
+    x = NULL, y = "Correlation (r)"
+  ) +
+  theme_minimal(base_size=13) +
+  theme(panel.grid.minor = element_blank(), plot.title = element_text(face="bold"))
+ggsave(file.path(DIR_FIGS, "Figure_04_RollingCorrelation.png"), p_fig4, width=10, height=5.6, dpi=DPI_OUT)
+
+# ---- FIGURE 5 (Year–Month heatmap of anomalies)
+df_hm <- df_ts |>
+  mutate(Year = year(date), Month = month(date, label=TRUE, abbr=TRUE)) |>
+  select(Year, Month, rain_anom_mean)
+
+p_fig5 <- ggplot(df_hm, aes(Month, Year, fill = rain_anom_mean)) +
+  geom_tile() +
+  scale_fill_gradient2(low="#2166AC", mid="white", high="#B2182B", midpoint=0, na.value="grey95") +
+  labs(
+    title = "Figure 5. Heatmap of monthly rainfall anomalies (Year × Month)",
+    x = NULL, y = NULL, fill = "Anom (mm)"
+  ) +
+  theme_minimal(base_size=13) +
+  theme(panel.grid = element_blank(), plot.title = element_text(face="bold"))
+ggsave(file.path(DIR_FIGS, "Figure_05_Heatmap_YearMonth.png"), p_fig5, width=9.8, height=7.0, dpi=DPI_OUT)
+
+# ---- FIGURE 6 (Probability of wet/dry months by ENSO phase)
+wet_thr <- quantile(df_ts$rain_anom_mean, probs = Q_WET, na.rm=TRUE)
+dry_thr <- quantile(df_ts$rain_anom_mean, probs = Q_DRY, na.rm=TRUE)
+
+df_prob <- df_ts |>
+  mutate(
+    wet = rain_anom_mean >= wet_thr,
+    dry = rain_anom_mean <= dry_thr
+  ) |>
+  group_by(phase) |>
+  summarise(
+    P_wet = mean(wet, na.rm=TRUE),
+    P_dry = mean(dry, na.rm=TRUE),
+    n = n(),
+    .groups = "drop"
+  ) |>
+  pivot_longer(c(P_wet, P_dry), names_to="Type", values_to="Probability") |>
+  mutate(Type = recode(Type, P_wet="Wet month", P_dry="Dry month"))
+
+p_fig6 <- ggplot(df_prob, aes(phase, Probability, group = Type)) +
+  geom_line(aes(linetype=Type), linewidth=0.9) +
+  geom_point(aes(shape=Type), size=2.8) +
+  scale_y_continuous(labels = percent_format(accuracy=1), limits=c(0,1)) +
+  labs(
+    title = "Figure 6. Probability of wet/dry months by ENSO phase",
+    subtitle = sprintf("Wet ≥ %.0fth percentile; Dry ≤ %.0fth percentile", Q_WET*100, Q_DRY*100),
+    x = NULL, y = "Probability"
+  ) +
+  theme_minimal(base_size=13) +
+  theme(panel.grid.minor = element_blank(), plot.title = element_text(face="bold"),
+        legend.position="bottom", legend.title=element_blank())
+ggsave(file.path(DIR_FIGS, "Figure_06_Prob_WetDry.png"), p_fig6, width=9, height=5.8, dpi=DPI_OUT)
+
+# ----------------------------
+# 8) SPATIAL MAPS (COMPOSITES / CORR / SLOPE / P / SD)
+# ----------------------------
+# 8.1 Composites
+comp_el <- if (length(idx_el) > 1) app(r_anom[[idx_el]], mean, na.rm=TRUE) else r_anom[[1]]*NA
+comp_la <- if (length(idx_la) > 1) app(r_anom[[idx_la]], mean, na.rm=TRUE) else r_anom[[1]]*NA
+comp_ne <- if (length(idx_ne) > 1) app(r_anom[[idx_ne]], mean, na.rm=TRUE) else r_anom[[1]]*NA
+diff_el_la <- comp_el - comp_la
+
+# 8.2 Pixel-wise correlation, slope, p-value (safe functions)
+cor_safe <- function(x, y) {
+  ok <- is.finite(x) & is.finite(y)
+  if (sum(ok) < 30) return(NA_real_)
+  cor(x[ok], y[ok])
+}
+slope_safe <- function(x, y) {
+  ok <- is.finite(x) & is.finite(y)
+  if (sum(ok) < 30) return(NA_real_)
+  coef(lm(x[ok] ~ y[ok]))[2]
+}
+pval_safe <- function(x, y) {
+  ok <- is.finite(x) & is.finite(y)
+  if (sum(ok) < 30) return(NA_real_)
+  cor.test(x[ok], y[ok])$p.value
+}
+
+r_cor   <- app(r_anom, function(x) cor_safe(x, enso_vec))
+r_slope <- app(r_anom, function(x) slope_safe(x, enso_vec))
+r_pval  <- app(r_anom, function(x) pval_safe(x, enso_vec))
+
+# Significance masks (p < 0.05)
+r_sig05_cor   <- classify(r_pval, rbind(c(-Inf, 0.05, 1), c(0.05, Inf, NA)))
+r_sig05_slope <- r_sig05_cor  # same pvalue basis
+
+# 8.3 Uncertainty (SD)
+sd_all <- app(r_anom, sd, na.rm=TRUE)
+sd_el  <- if (length(idx_el) > 1) app(r_anom[[idx_el]], sd, na.rm=TRUE) else r_anom[[1]]*NA
+sd_la  <- if (length(idx_la) > 1) app(r_anom[[idx_la]], sd, na.rm=TRUE) else r_anom[[1]]*NA
+sd_ne  <- if (length(idx_ne) > 1) app(r_anom[[idx_ne]], sd, na.rm=TRUE) else r_anom[[1]]*NA
+
+# ----------------------------
+# 9) EXPORT ALL RASTERS (GeoTIFF) – named like your final list
+# ----------------------------
+writeRaster(comp_el,      file.path(DIR_RAST, "ME_COMP_ElNino_mm.tif"), overwrite=TRUE)
+writeRaster(comp_la,      file.path(DIR_RAST, "ME_COMP_LaNina_mm.tif"), overwrite=TRUE)
+writeRaster(comp_ne,      file.path(DIR_RAST, "ME_COMP_Neutral_mm.tif"), overwrite=TRUE)
+writeRaster(diff_el_la,   file.path(DIR_RAST, "ME_DIFF_ElMinusLa_mm.tif"), overwrite=TRUE)
+
+writeRaster(r_cor,        file.path(DIR_RAST, "ME_CORR_Nino34_Rain_r.tif"), overwrite=TRUE)
+writeRaster(r_pval,       file.path(DIR_RAST, "ME_PVAL_Nino34_Rain.tif"), overwrite=TRUE)
+writeRaster(r_sig05_cor,  file.path(DIR_RAST, "ME_CORR_SIG_p005.tif"), overwrite=TRUE)
+
+writeRaster(r_slope,      file.path(DIR_RAST, "ME_SLOPE_mm_perC.tif"), overwrite=TRUE)
+writeRaster(r_sig05_slope,file.path(DIR_RAST, "ME_SLOPE_SIG_p005.tif"), overwrite=TRUE)
+
+writeRaster(sd_all,       file.path(DIR_RAST, "ME_SD_All_mm.tif"), overwrite=TRUE)
+writeRaster(sd_el,        file.path(DIR_RAST, "ME_SD_ElNino_mm.tif"), overwrite=TRUE)
+writeRaster(sd_la,        file.path(DIR_RAST, "ME_SD_LaNina_mm.tif"), overwrite=TRUE)
+writeRaster(sd_ne,        file.path(DIR_RAST, "ME_SD_Neutral_mm.tif"), overwrite=TRUE)
+
+# ----------------------------
+# 10) MAP FIGURES (GIS cartographic PNGs with scale+north arrow)
+# Figure 7–10 in your manuscript text
+# ----------------------------
+
+# Figure 7: Composite maps (El, La, Neutral, Diff)
+plot_map_cartographic(comp_el, me_sf,
+  "Figure 7a. El Niño composite rainfall anomaly", "Anomaly (mm)",
+  mode="diverging", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_07a_Map_COMP_ElNino.png"),
+  dpi = DPI_OUT
+)
+plot_map_cartographic(comp_la, me_sf,
+  "Figure 7b. La Niña composite rainfall anomaly", "Anomaly (mm)",
+  mode="diverging", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_07b_Map_COMP_LaNina.png"),
+  dpi = DPI_OUT
+)
+plot_map_cartographic(comp_ne, me_sf,
+  "Figure 7c. Neutral composite rainfall anomaly", "Anomaly (mm)",
+  mode="diverging", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_07c_Map_COMP_Neutral.png"),
+  dpi = DPI_OUT
+)
+plot_map_cartographic(diff_el_la, me_sf,
+  "Figure 7d. ENSO impact (El Niño − La Niña)", "Difference (mm)",
+  mode="diverging", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_07d_Map_DIFF_ElMinusLa.png"),
+  dpi = DPI_OUT
+)
+
+# Figure 8: Correlation + Sensitivity (with significance stippling)
+plot_map_cartographic(r_cor, me_sf,
+  "Figure 8a. ENSO–Rainfall correlation (Niño3.4 vs rainfall anomaly)", "r",
+  mode="diverging", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_08a_Map_CORR_r.png"),
+  dpi = DPI_OUT,
+  mask_sig = r_sig05_cor
+)
+plot_map_cartographic(r_slope, me_sf,
+  "Figure 8b. ENSO sensitivity (rainfall change per 1°C Niño3.4)", "mm/°C",
+  mode="diverging", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_08b_Map_SLOPE_mm_perC.png"),
+  dpi = DPI_OUT,
+  mask_sig = r_sig05_slope
+)
+
+# Figure 9: p-value map (sequential)
+plot_map_cartographic(r_pval, me_sf,
+  "Figure 9. Significance of ENSO–Rainfall coupling (p-value)", "p",
+  mode="sequential", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_09_Map_PVALUE.png"),
+  dpi = DPI_OUT
+)
+
+# Figure 10: SD maps (All, El, La, Neutral)
+plot_map_cartographic(sd_all, me_sf,
+  "Figure 10a. Rainfall anomaly variability (SD) — All months", "SD (mm)",
+  mode="sequential", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_10a_Map_SD_All.png"),
+  dpi = DPI_OUT
+)
+plot_map_cartographic(sd_el, me_sf,
+  "Figure 10b. Rainfall anomaly variability (SD) — El Niño", "SD (mm)",
+  mode="sequential", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_10b_Map_SD_ElNino.png"),
+  dpi = DPI_OUT
+)
+plot_map_cartographic(sd_la, me_sf,
+  "Figure 10c. Rainfall anomaly variability (SD) — La Niña", "SD (mm)",
+  mode="sequential", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_10c_Map_SD_LaNina.png"),
+  dpi = DPI_OUT
+)
+plot_map_cartographic(sd_ne, me_sf,
+  "Figure 10d. Rainfall anomaly variability (SD) — Neutral", "SD (mm)",
+  mode="sequential", midpoint=0,
+  out_png = file.path(DIR_MAPS, "Figure_10d_Map_SD_Neutral.png"),
+  dpi = DPI_OUT
+)
+
+# ----------------------------
+# 11) TABLES (CSV + XLSX) – Table 1 & Table 2 (+ Supplementary)
+# ----------------------------
+tab1 <- tibble(
+  Dataset = c("CHIRPS v2.0", "Niño3.4 index"),
+  Variable = c("Monthly rainfall", "SST anomaly"),
+  Spatial_Resolution = c(ifelse(FACT_AGG==1, "0.05° (~5 km)", sprintf("Aggregated x%d", FACT_AGG)), "N/A"),
+  Temporal_Resolution = c("Monthly", "Monthly"),
+  Period = c(sprintf("%s to %s", min(df_ts$date), max(df_ts$date)),
+             sprintf("%s to %s", min(df_nino$date), max(df_nino$date))),
+  Source = c("UCSB CHC (CHIRPS)", "NOAA PSL (Niño3.4)")
+)
+
+tab2 <- tibble(
+  Metric = c("Sensitivity (mm/°C)", "R-squared", "p-value (slope)", "N (months)"),
+  Value  = c(slope, r2, pval, nrow(df_ts))
+)
+
+# Supplementary: phase counts + probabilities
+tabS1 <- df_ts |>
+  count(phase, name="N_months")
+
+tabS2 <- df_prob |>
+  tidyr::pivot_wider(names_from = Type, values_from = Probability)
+
+write.csv(tab1, file.path(DIR_TABS, "Table_01_DataSummary.csv"), row.names=FALSE)
+write.csv(tab2, file.path(DIR_TABS, "Table_02_ENSO_Rain_Stats.csv"), row.names=FALSE)
+write.csv(tabS1, file.path(DIR_SUPP, "Table_S1_ENSO_PhaseCounts.csv"), row.names=FALSE)
+write.csv(tabS2, file.path(DIR_SUPP, "Table_S2_WetDry_Probabilities.csv"), row.names=FALSE)
+
+# Excel workbook with all tables
+wb <- createWorkbook()
+addWorksheet(wb, "Table1_DataSummary"); writeData(wb, "Table1_DataSummary", tab1)
+addWorksheet(wb, "Table2_Stats"); writeData(wb, "Table2_Stats", tab2)
+addWorksheet(wb, "Supp_TableS1_PhaseCounts"); writeData(wb, "Supp_TableS1_PhaseCounts", tabS1)
+addWorksheet(wb, "Supp_TableS2_Probabilities"); writeData(wb, "Supp_TableS2_Probabilities", tabS2)
+saveWorkbook(wb, file.path(DIR_TABS, "All_Tables.xlsx"), overwrite=TRUE)
+
+# ----------------------------
+# 12) SUPPLEMENTARY FIGURES (optional)
+# ----------------------------
+# S1: Area-mean anomaly time series
+p_s1 <- ggplot(df_ts, aes(date, rain_anom_mean)) +
+  geom_hline(yintercept=0, linewidth=0.35) +
+  geom_line(linewidth=0.65) +
+  labs(title="Figure S1. Area-mean rainfall anomalies over the Middle East", x=NULL, y="Anomaly (mm)") +
+  theme_minimal(base_size=13) +
+  theme(panel.grid.minor = element_blank(), plot.title = element_text(face="bold"))
+ggsave(file.path(DIR_SUPP, "Figure_S1_TimeSeries_AreaMean.png"), p_s1, width=10, height=5.4, dpi=DPI_OUT)
+
+# S2: Niño3.4 time series
+p_s2 <- ggplot(df_ts, aes(date, nino34)) +
+  geom_hline(yintercept=0, linewidth=0.35) +
+  geom_line(linewidth=0.65) +
+  geom_hline(yintercept=c(-0.5,0.5), linetype="dashed", linewidth=0.35) +
+  labs(title="Figure S2. Niño3.4 index time series (aligned to rainfall)", x=NULL, y="Niño3.4 (°C)") +
+  theme_minimal(base_size=13) +
+  theme(panel.grid.minor = element_blank(), plot.title = element_text(face="bold"))
+ggsave(file.path(DIR_SUPP, "Figure_S2_Nino34_TimeSeries.png"), p_s2, width=10, height=5.4, dpi=DPI_OUT)
+
+# ----------------------------
+# 13) CAPTION LIST (for manuscript)
+# ----------------------------
+captions <- tibble(
+  Item = c(
+    "Figure 1","Figure 2","Figure 3","Figure 4","Figure 5","Figure 6",
+    "Figure 7a","Figure 7b","Figure 7c","Figure 7d",
+    "Figure 8a","Figure 8b","Figure 9","Figure 10a","Figure 10b","Figure 10c","Figure 10d",
+    "Table 1","Table 2","Figure S1","Figure S2","Table S1","Table S2"
+  ),
+  File = c(
+    file.path(DIR_FIGS,"Figure_01_StudyArea.png"),
+    file.path(DIR_FIGS,"Figure_02_Scatter_ENSO_Rain.png"),
+    file.path(DIR_FIGS,"Figure_03_Violin_Uncertainty.png"),
+    file.path(DIR_FIGS,"Figure_04_RollingCorrelation.png"),
+    file.path(DIR_FIGS,"Figure_05_Heatmap_YearMonth.png"),
+    file.path(DIR_FIGS,"Figure_06_Prob_WetDry.png"),
+    file.path(DIR_MAPS,"Figure_07a_Map_COMP_ElNino.png"),
+    file.path(DIR_MAPS,"Figure_07b_Map_COMP_LaNina.png"),
+    file.path(DIR_MAPS,"Figure_07c_Map_COMP_Neutral.png"),
+    file.path(DIR_MAPS,"Figure_07d_Map_DIFF_ElMinusLa.png"),
+    file.path(DIR_MAPS,"Figure_08a_Map_CORR_r.png"),
+    file.path(DIR_MAPS,"Figure_08b_Map_SLOPE_mm_perC.png"),
+    file.path(DIR_MAPS,"Figure_09_Map_PVALUE.png"),
+    file.path(DIR_MAPS,"Figure_10a_Map_SD_All.png"),
+    file.path(DIR_MAPS,"Figure_10b_Map_SD_ElNino.png"),
+    file.path(DIR_MAPS,"Figure_10c_Map_SD_LaNina.png"),
+    file.path(DIR_MAPS,"Figure_10d_Map_SD_Neutral.png"),
+    file.path(DIR_TABS,"Table_01_DataSummary.csv"),
+    file.path(DIR_TABS,"Table_02_ENSO_Rain_Stats.csv"),
+    file.path(DIR_SUPP,"Figure_S1_TimeSeries_AreaMean.png"),
+    file.path(DIR_SUPP,"Figure_S2_Nino34_TimeSeries.png"),
+    file.path(DIR_SUPP,"Table_S1_ENSO_PhaseCounts.csv"),
+    file.path(DIR_SUPP,"Table_S2_WetDry_Probabilities.csv")
+  ),
+  Caption = c(
+    "Study area boundary used for all analyses (Middle East countries).",
+    "Scatter of Niño3.4 vs area-mean rainfall anomalies; LOESS fit; sensitivity and R² annotated.",
+    "Rainfall anomaly distributions by ENSO phase (violin + box).",
+    sprintf("Rolling correlation between Niño3.4 and rainfall anomalies (%d-month window).", ROLL_WIN),
+    "Year–month heatmap of rainfall anomalies highlighting interannual variability.",
+    sprintf("Probability of wet/dry months by ENSO phase (wet ≥ %.0fth pct; dry ≤ %.0fth pct).", Q_WET*100, Q_DRY*100),
+    "El Niño composite rainfall anomaly (mm).",
+    "La Niña composite rainfall anomaly (mm).",
+    "Neutral composite rainfall anomaly (mm).",
+    "Difference map: El Niño minus La Niña (mm).",
+    "Pixel-wise ENSO–rainfall correlation (r); stippling shows p < 0.05.",
+    "ENSO sensitivity (mm/°C); stippling shows p < 0.05.",
+    "p-value map for ENSO–rainfall coupling.",
+    "Rainfall anomaly variability (SD) for all months.",
+    "Rainfall anomaly variability (SD) during El Niño.",
+    "Rainfall anomaly variability (SD) during La Niña.",
+    "Rainfall anomaly variability (SD) during Neutral.",
+    "Dataset summary (CHIRPS and Niño3.4).",
+    "Regional ENSO–rainfall regression statistics.",
+    "Area-mean rainfall anomalies time series.",
+    "Niño3.4 time series aligned to rainfall months.",
+    "ENSO phase sample sizes (months).",
+    "Wet/dry probabilities by ENSO phase."
+  )
+)
+write.csv(captions, file.path(DIR_OUT, "Captions_Figures_Tables.csv"), row.names=FALSE)
+
+# ----------------------------
+# 14) FINISHED
+# ----------------------------
+cat("\n✅ FINISHED SUCCESSFULLY\n",
+    "Figures:      ", normalizePath(DIR_FIGS), "\n",
+    "Map PNGs:     ", normalizePath(DIR_MAPS), "\n",
+    "GeoTIFFs:     ", normalizePath(DIR_RAST), "\n",
+    "Tables:       ", normalizePath(DIR_TABS), "\n",
+    "Supplementary:", normalizePath(DIR_SUPP), "\n",
+    "Captions CSV: ", normalizePath(file.path(DIR_OUT, "Captions_Figures_Tables.csv")), "\n", sep="")
